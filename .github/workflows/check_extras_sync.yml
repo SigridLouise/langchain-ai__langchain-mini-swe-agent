@@ -1,0 +1,76 @@
+# See `.github/scripts/check_extras_sync.py` for the rationale.
+
+name: "🔍 Check Extras Sync"
+
+on:
+  pull_request:
+    paths:
+      - "libs/**/pyproject.toml"
+      - ".github/scripts/check_extras_sync.py"
+      - ".github/workflows/check_extras_sync.yml"
+  push:
+    branches: [master]
+    paths:
+      - "libs/**/pyproject.toml"
+      - ".github/scripts/check_extras_sync.py"
+      - ".github/workflows/check_extras_sync.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-extras-sync:
+    name: Check Dependency Declaration Sync
+    if: github.repository_owner == 'SigridLouise'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python and uv
+        uses: ./.github/actions/uv_setup
+        with:
+          python-version: "3.13"
+
+      - name: Check extras sync
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t pyprojects < <(
+            find libs -type f -name pyproject.toml \
+              -not -path '*/.venv/*' \
+              -not -path '*/venv/*' \
+              -not -path '*/node_modules/*' \
+              -not -path '*/build/*' \
+              -not -path '*/dist/*' \
+              -not -path '*/.tox/*' \
+              -not -path '*/.nox/*' \
+              | sort
+          )
+
+          if [ "${#pyprojects[@]}" -eq 0 ]; then
+            echo "::error::No package pyproject.toml files found under libs/"
+            exit 1
+          fi
+
+          failed_files=()
+          for pyproject in "${pyprojects[@]}"; do
+            echo "::group::Checking ${pyproject}"
+            if ! uv run --no-project python .github/scripts/check_extras_sync.py "${pyproject}"; then
+              failed_files+=("${pyproject}")
+            fi
+            echo "::endgroup::"
+          done
+
+          if [ "${#failed_files[@]}" -gt 0 ]; then
+            printf '::error::Extras sync check failed for %d package(s): %s\n' \
+              "${#failed_files[@]}" "${failed_files[*]}"
+            exit 1
+          fi
+
+          echo "Extras sync check passed for ${#pyprojects[@]} package(s)."

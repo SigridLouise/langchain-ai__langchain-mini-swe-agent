@@ -1,0 +1,89 @@
+# CodSpeed performance benchmarks.
+#
+# Runs benchmarks on changed packages and uploads results to CodSpeed.
+# Separated from the main CI workflow so that push-to-master baseline runs
+# are never cancelled by subsequent merges (cancel-in-progress is only
+# enabled for pull_request events).
+
+name: "⚡ CodSpeed"
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# On PRs, cancel stale runs when new commits are pushed.
+# On push-to-master, never cancel — these runs populate CodSpeed baselines.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  UV_FROZEN: "true"
+  UV_NO_SYNC: "true"
+
+jobs:
+  build:
+    name: Determine Benchmark Scope
+    if: github.repository_owner == 'SigridLouise' && !contains(github.event.pull_request.labels.*.name, 'codspeed-ignore')
+    runs-on: ubuntu-latest
+    outputs:
+      codspeed: ${{ steps.set-matrix.outputs.codspeed }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python and uv
+        uses: ./.github/actions/uv_setup
+        with:
+          python-version: "3.13"
+
+      - name: Get changed files
+        id: changed-files
+        uses: Ana06/get-changed-files@25f79e676e7ea1868813e21465014798211fad8c # v2.3.0
+        with:
+          format: json
+
+      - name: Determine benchmark scope
+        id: set-matrix
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all }}
+        run: |
+          set -euo pipefail
+          analysis_output="$(uv run --no-project --with packaging --with requests python .github/scripts/check_diff.py "$CHANGED_FILES")"
+          codspeed="$(printf '%s\n' "$analysis_output" | sed -n 's/^codspeed=//p')"
+          echo "codspeed=${codspeed}" >> "$GITHUB_OUTPUT"
+
+  benchmarks:
+    name: Run and Submit Performance Benchmarks
+    needs: build
+    if: needs.build.result == 'success' && needs.build.outputs.codspeed != '[]'
+    runs-on: codspeed-macro
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.codspeed) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python and uv
+        uses: ./.github/actions/uv_setup
+        with:
+          python-version: "3.13.11"
+          working-directory: ${{ matrix.working-directory }}
+
+      - name: Install test dependencies
+        working-directory: ${{ matrix.working-directory }}
+        run: uv sync --group test
+
+      - name: Run benchmarks
+        uses: CodSpeedHQ/action@f22792bfac16f3e14eb9fbea76f4a48e9cc22b93 # v4.19.1
+        with:
+          mode: ${{ matrix.codspeed-mode }}
+          token: ${{ secrets.CODSPEED_TOKEN }}
+          working-directory: ${{ matrix.working-directory }}
+          run: uv run --group test pytest tests/benchmarks --codspeed
